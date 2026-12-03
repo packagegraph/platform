@@ -200,6 +200,23 @@ impl HostLimiter {
         }
     }
 
+    /// Hold every request to `host` for `d`, without changing its interval
+    /// afterwards: a one-off "back off for a minute" is not a statement
+    /// about how fast the host may be called once the minute is over.
+    pub fn pause(&self, host: &str, d: Duration) {
+        let mut guard = self.lock();
+        let now = Instant::now();
+        let default_interval = self.default_interval;
+        let entry = guard.entry(host.to_string()).or_insert(HostState {
+            interval: default_interval,
+            next_allowed: now,
+        });
+        let floor = now + d;
+        if floor > entry.next_allowed {
+            entry.next_allowed = floor;
+        }
+    }
+
     /// Widen a host's interval, e.g. after it sent `Retry-After`. Never
     /// shrinks an existing interval.
     pub fn widen(&self, host: &str, at_least: Duration) {
@@ -274,6 +291,16 @@ const HOST_INTERVALS: &[(&str, Duration)] = &[
     ("api.osv.dev", Duration::from_millis(500)),
     ("access.redhat.com", Duration::from_millis(500)),
     ("koji.fedoraproject.org", Duration::from_millis(500)),
+    // CDN-fronted, read-only JSON APIs: every response is a cacheable object
+    // served from a Fastly edge, so per-request spacing only slows us down.
+    // A 429 still widens the interval through `Retry-After`.
+    ("pypi.org", Duration::ZERO),
+    ("registry.npmjs.org", Duration::ZERO),
+    // Maven Central: static files behind a CDN, every one carrying an ETag.
+    // The Maven collector serves cached release POMs without a request and
+    // revalidates maven-metadata.xml, so a repeat run is mostly 304s.
+    ("repo1.maven.org", Duration::ZERO),
+    ("repo.maven.apache.org", Duration::ZERO),
 ];
 
 impl Default for HostLimiter {
@@ -485,21 +512,38 @@ impl HttpTransport {
                 _ => {}
             }
 
+            // GitHub's secondary rate limit answers 403, not 429, and asks
+            // for a pause (Retry-After, or "wait a minute" when absent). A
+            // plain 403 -- a primary limit spent, or a real refusal -- is
+            // still final.
+            let secondary_limit = is_secondary_rate_limit(&err, retry_after);
+            if secondary_limit {
+                self.stats.record_rate_limited();
+            }
+
             attempt += 1;
-            if !err.is_retryable() || attempt >= self.policy.max_attempts {
+            if !(err.is_retryable() || secondary_limit) || attempt >= self.policy.max_attempts {
                 self.stats.record_failure();
                 return Err(err);
             }
 
             // A server-supplied Retry-After is an instruction: obey it
             // verbatim and slow this host down for the rest of the run.
-            // Only self-chosen backoff gets jittered.
-            let delay = match retry_after {
-                Some(wait) => {
-                    self.limiter.widen(&host, wait);
-                    wait
+            // Only self-chosen backoff gets jittered. A secondary limit
+            // pauses the host instead: its Retry-After is a minute, and
+            // keeping a minute between all later requests would be absurd.
+            let delay = if secondary_limit {
+                let wait = retry_after.unwrap_or(SECONDARY_LIMIT_PAUSE);
+                self.limiter.pause(&host, wait);
+                wait
+            } else {
+                match retry_after {
+                    Some(wait) => {
+                        self.limiter.widen(&host, wait);
+                        wait
+                    }
+                    None => self.policy.jittered(self.policy.backoff_delay(attempt - 1)),
                 }
-                None => self.policy.jittered(self.policy.backoff_delay(attempt - 1)),
             };
 
             self.stats.record_retry();
@@ -609,6 +653,24 @@ impl HttpTransport {
 impl Default for HttpTransport {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// How long to back off from a secondary rate limit that names no
+/// `Retry-After`: GitHub documents "wait at least one minute".
+const SECONDARY_LIMIT_PAUSE: Duration = Duration::from_secs(60);
+
+/// A 403 that is a request to slow down rather than a refusal: one that
+/// carries `Retry-After`, or GitHub's secondary-rate-limit message.
+fn is_secondary_rate_limit(err: &FetchError, retry_after: Option<Duration>) -> bool {
+    match err {
+        FetchError::HttpStatus { status: 403, body, .. } => {
+            retry_after.is_some()
+                || body
+                    .as_deref()
+                    .is_some_and(|b| b.contains("secondary rate limit"))
+        }
+        _ => false,
     }
 }
 
@@ -730,6 +792,18 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(300),
             "distinct hosts must not serialise, elapsed {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn maven_central_is_not_paced() {
+        // A repeat Maven run is mostly 304s for maven-metadata.xml, so
+        // pacing would only slow it down.
+        let limiter = HostLimiter::default();
+        assert_eq!(limiter.interval_for("repo1.maven.org"), Duration::ZERO);
+        assert_eq!(
+            limiter.interval_for("repo.maven.apache.org"),
+            Duration::ZERO
         );
     }
 
@@ -1003,6 +1077,53 @@ mod tests {
             "Retry-After must be obeyed verbatim, not jittered down"
         );
         assert_eq!(t.stats().rate_limited, 1);
+    }
+
+    #[test]
+    fn a_secondary_rate_limit_403_is_waited_out_without_slowing_the_host() {
+        let mut server = mockito::Server::new();
+        let limited = server
+            .mock("POST", "/graphql")
+            .with_status(403)
+            .with_header("retry-after", "1")
+            .with_body(r#"{"message": "You have exceeded a secondary rate limit."}"#)
+            .expect(1)
+            .create();
+        let ok = server
+            .mock("POST", "/graphql")
+            .with_status(200)
+            .with_body("{}")
+            .expect(1)
+            .create();
+
+        let t = test_transport(fast_policy(5));
+        let start = std::time::Instant::now();
+        let resp = t.post(&format!("{}/graphql", server.url()), &[], vec![]).unwrap();
+
+        limited.assert();
+        ok.assert();
+        assert_eq!(resp.bytes, b"{}");
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert_eq!(t.stats().rate_limited, 1);
+        let host = host_of(&server.url());
+        assert!(
+            t.limiter.interval_for(&host) < Duration::from_secs(1),
+            "a pause must not become the host's interval"
+        );
+    }
+
+    #[test]
+    fn a_plain_403_is_not_retried() {
+        let mut server = mockito::Server::new();
+        let refused = server
+            .mock("GET", "/private")
+            .with_status(403)
+            .with_body(r#"{"message": "Resource not accessible by integration"}"#)
+            .expect(1)
+            .create();
+        let t = test_transport(fast_policy(5));
+        assert!(t.get(&format!("{}/private", server.url()), None).is_err());
+        refused.assert();
     }
 
     #[test]
@@ -1361,10 +1482,7 @@ mod tests {
         }
 
         // Anything unlisted falls back to the default.
-        assert_eq!(
-            limiter.interval_for("registry.npmjs.org"),
-            DEFAULT_RATE_LIMIT
-        );
+        assert_eq!(limiter.interval_for("rubygems.org"), DEFAULT_RATE_LIMIT);
     }
 
     #[test]

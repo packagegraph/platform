@@ -101,3 +101,23 @@ fn test_pypi_invalid_cache_dir_degrades_gracefully() {
         stderr
     );
 }
+
+#[test]
+fn test_pypi_cli_accepts_release_files_flag() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pg-collect"))
+        .args(["pypi", "--help"])
+        .output()
+        .expect("Failed to run pg-collect");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("--release-files"),
+        "pypi --help should list --release-files flag"
+    );
+
+    // An unknown mode is refused before any network access.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pg-collect"))
+        .args(["pypi", "--release-files", "every", "-o", "/dev/null"])
+        .output()
+        .expect("Failed to run pg-collect");
+    assert!(!output.status.success());
+}

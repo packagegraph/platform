@@ -12,15 +12,20 @@ use crate::cache::{FileCache, MinioConfig};
 use crate::enricher::github_owner_repo;
 use crate::fetch_error::FetchError;
 use crate::forge;
-use crate::http_transport::HttpTransport;
+use crate::cached_fetch::CachedFetcher;
+use crate::http_cache::HttpCache;
+use crate::http_transport::{HostLimiter, HttpTransport};
 use crate::ntriples::NTriplesWriter;
 use crate::sparql::{make_sparql_client, SparqlAuth, SparqlBackend, SparqlClient};
 use crate::uris::*;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use rayon::prelude::*;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::io::Result;
+use std::io::{BufRead, Result};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// GraphQL API v4 response wrapper. rateLimit is inside `data` (GraphQL top-level field).
 #[derive(Debug, Serialize, Deserialize)]
@@ -206,73 +211,91 @@ struct GitHubLicense {
     name: Option<String>,
 }
 
-/// GraphQL query template for repository enrichment (expanded - Tier 1+2).
-const GRAPHQL_REPO_QUERY: &str = r#"
-query RepoEnrichment($owner: String!, $name: String!) {
-  rateLimit {
-    cost
-    limit
-    remaining
-    nodeCount
-  }
-  repository(owner: $owner, name: $name) {
-    url
-    description
-    isArchived
-    isFork
-    pushedAt
-    stargazerCount
-    forkCount
-    watchers { totalCount }
-    issues(states: OPEN) { totalCount }
-    pullRequests(states: OPEN) { totalCount }
-    createdAt
-    updatedAt
-    homepageUrl
-    diskUsage
-    hasWikiEnabled
-    hasIssuesEnabled
-    isTemplate
-    primaryLanguage { name }
-    defaultBranchRef {
-      name
-      target {
-        ... on Commit {
-          oid
-          author {
-            name
-            email
-            user { login }
-          }
-          signature {
-            isValid
-            state
-            wasSignedByGitHub
-          }
+/// The repository fields every enrichment query asks for (expanded - Tier 1+2).
+const REPO_FIELDS_FRAGMENT: &str = r#"
+fragment RepoFields on Repository {
+  url
+  description
+  isArchived
+  isFork
+  pushedAt
+  stargazerCount
+  forkCount
+  watchers { totalCount }
+  issues(states: OPEN) { totalCount }
+  pullRequests(states: OPEN) { totalCount }
+  createdAt
+  updatedAt
+  homepageUrl
+  diskUsage
+  hasWikiEnabled
+  hasIssuesEnabled
+  isTemplate
+  primaryLanguage { name }
+  defaultBranchRef {
+    name
+    target {
+      ... on Commit {
+        oid
+        author {
+          name
+          email
+          user { login }
+        }
+        signature {
+          isValid
+          state
+          wasSignedByGitHub
         }
       }
     }
-    licenseInfo { spdxId }
-    repositoryTopics(first: 20) {
-      nodes { topic { name } }
+  }
+  licenseInfo { spdxId }
+  repositoryTopics(first: 20) {
+    nodes { topic { name } }
+  }
+  releases(first: 10, orderBy: {field: CREATED_AT, direction: DESC}) {
+    nodes {
+      tagName
+      publishedAt
+      isPrerelease
     }
-    releases(first: 10, orderBy: {field: CREATED_AT, direction: DESC}) {
-      nodes {
-        tagName
-        publishedAt
-        isPrerelease
-      }
-    }
-    languages(first: 50, orderBy: {field: SIZE, direction: DESC}) {
-      totalSize
-      edges {
-        size
-        node { name }
-      }
+  }
+  languages(first: 50, orderBy: {field: SIZE, direction: DESC}) {
+    totalSize
+    edges {
+      size
+      node { name }
     }
   }
 }
 "#;
+
+/// GraphQL query for a single repository.
+fn single_repo_query() -> String {
+    format!(
+        "query RepoEnrichment($owner: String!, $name: String!) {{\n  rateLimit {{ cost limit remaining nodeCount }}\n  repository(owner: $owner, name: $name) {{ ...RepoFields }}\n}}\n{REPO_FIELDS_FRAGMENT}"
+    )
+}
+
+/// GraphQL query for `n` repositories at once, aliased `r0`..`r{n-1}` with
+/// variables `$o{i}`/`$n{i}`. One request instead of `n`, and GitHub prices
+/// it by the connections it asks for, not by the number of repositories:
+/// a batch of 25 costs a few points where 25 single queries cost 25.
+fn batch_repo_query(n: usize) -> String {
+    let mut vars = Vec::with_capacity(n);
+    let mut fields = String::new();
+    for i in 0..n {
+        vars.push(format!("$o{i}: String!, $n{i}: String!"));
+        fields.push_str(&format!(
+            "  r{i}: repository(owner: $o{i}, name: $n{i}) {{ ...RepoFields }}\n"
+        ));
+    }
+    format!(
+        "query RepoBatch({}) {{\n  rateLimit {{ cost limit remaining nodeCount }}\n{fields}}}\n{REPO_FIELDS_FRAGMENT}",
+        vars.join(", ")
+    )
+}
 
 /// GitHub REST API contributor data.
 #[derive(Debug, Serialize, Deserialize)]
@@ -283,6 +306,105 @@ struct GitHubContributor {
     contributor_type: Option<String>,
 }
 
+/// One repository to enrich, with the maintainers of the packages that
+/// point at it.
+struct RepoWork {
+    owner: String,
+    repo: String,
+    maintainers: BTreeSet<String>,
+}
+
+/// The rows `SparqlClient::query_github_homepages` returns -- (package,
+/// GitHub homepage, maintainer) -- read straight from collector output, so
+/// the enricher can run without a SPARQL endpoint. Files ending in `.gz`
+/// are decompressed; N-Quads lines are accepted too.
+pub fn github_homepages_from_ntriples(
+    paths: &[String],
+) -> Result<Vec<(String, String, Option<String>)>> {
+    const HOMEPAGE: &str = "<https://purl.org/packagegraph/ontology/core#homepage> ";
+    const MAINTAINED_BY: &str = "<https://purl.org/packagegraph/ontology/core#maintainedBy> ";
+
+    type Found = (Vec<(String, String)>, Vec<(String, String)>);
+    let per_file: Vec<Found> = paths
+        .par_iter()
+        .map(|path| -> Result<Found> {
+            let file = File::open(path)?;
+            let reader: Box<dyn BufRead> = if path.ends_with(".gz") {
+                Box::new(std::io::BufReader::with_capacity(
+                    1 << 20,
+                    flate2::read::MultiGzDecoder::new(file),
+                ))
+            } else {
+                Box::new(std::io::BufReader::with_capacity(1 << 20, file))
+            };
+            let (mut homepages, mut maintainers) = (Vec::new(), Vec::new());
+            for line in reader.lines() {
+                let line = line?;
+                if let Some((subject, object)) = split_statement(&line, HOMEPAGE) {
+                    if let Some(url) = parse_plain_literal(object) {
+                        if url.contains("github.com") {
+                            homepages.push((subject.to_string(), url));
+                        }
+                    }
+                } else if let Some((subject, object)) = split_statement(&line, MAINTAINED_BY) {
+                    if let Some(iri) = object.strip_prefix('<').and_then(|o| o.split('>').next()) {
+                        maintainers.push((subject.to_string(), iri.to_string()));
+                    }
+                }
+            }
+            Ok((homepages, maintainers))
+        })
+        .collect::<Result<_>>()?;
+
+    let mut homepages: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut maintainers: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for (h, m) in per_file {
+        homepages.extend(h);
+        for (pkg, maint) in m {
+            maintainers.entry(pkg).or_default().insert(maint);
+        }
+    }
+    let mut rows = Vec::new();
+    for (pkg, homepage) in homepages {
+        match maintainers.get(&pkg) {
+            Some(ms) => {
+                for m in ms {
+                    rows.push((pkg.clone(), homepage.clone(), Some(m.clone())));
+                }
+            }
+            None => rows.push((pkg, homepage, None)),
+        }
+    }
+    Ok(rows)
+}
+
+/// `<subject> <predicate> object ...` -> (subject IRI, rest after predicate).
+fn split_statement<'a>(line: &'a str, predicate: &str) -> Option<(&'a str, &'a str)> {
+    let rest = line.strip_prefix('<')?;
+    let (subject, rest) = rest.split_once("> ")?;
+    let object = rest.strip_prefix(predicate)?;
+    Some((subject, object))
+}
+
+/// The value of a plain N-Triples literal at the start of `s`, unescaped.
+fn parse_plain_literal(s: &str) -> Option<String> {
+    let mut chars = s.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
 pub struct GitHubEnricher {
     sparql: SparqlClient,
     transport: HttpTransport,
@@ -290,7 +412,53 @@ pub struct GitHubEnricher {
     token: Option<String>,
     github_api_base: String,
     pub graph_uri: Option<String>,
+    /// Read candidate homepages from these N-Triples files (optionally
+    /// gzipped) instead of querying the SPARQL endpoint.
+    ntriples_inputs: Vec<String>,
+    /// Requests in flight at once (GraphQL batches, contributor lookups).
+    concurrency: usize,
+    /// Repositories per GraphQL request.
+    graphql_batch: usize,
+    /// Contributor lists, cached with their ETag so an unchanged list is
+    /// revalidated with a 304, which GitHub does not count against the
+    /// rate limit.
+    contributors_cache: Option<HttpCache>,
+    contributors_ttl: Duration,
+    /// Repository data expires after `cache_ttl` by default; with this set,
+    /// each repository's TTL is spread between it and `cache_ttl`, by a
+    /// hash of the cache key, so the corpus is refreshed a slice per run
+    /// instead of all at once.
+    cache_ttl_min: Option<Duration>,
+    cache_ttl: Duration,
+    /// Contributor requests this run may still make; `None` is unlimited.
+    contributor_budget: Option<AtomicUsize>,
+    stats: EnrichStats,
 }
+
+/// The outcome of a GraphQL repository lookup: the repository and, for a
+/// live response, the rate limit it reported.
+type GraphQlLookup =
+    std::result::Result<(GraphQlRepository, Option<GraphQlRateLimit>), String>;
+
+/// Counters reported at the end of a run.
+#[derive(Debug, Default)]
+struct EnrichStats {
+    graphql_requests: AtomicUsize,
+    graphql_cached: AtomicUsize,
+    graphql_fetched: AtomicUsize,
+    contributors_cached: AtomicUsize,
+    contributors_fetched: AtomicUsize,
+    contributors_skipped: AtomicUsize,
+}
+
+/// Default number of repositories per GraphQL request.
+pub const DEFAULT_GRAPHQL_BATCH: usize = 25;
+/// Default number of concurrent GitHub requests.
+pub const DEFAULT_CONCURRENCY: usize = 4;
+/// Spacing between two requests to api.github.com from this enricher:
+/// 600 a minute, under GitHub's secondary limit of 900 REST points a
+/// minute. A `Retry-After` from GitHub still widens it.
+const GITHUB_API_INTERVAL: Duration = Duration::from_millis(100);
 
 impl GitHubEnricher {
     pub fn new(
@@ -307,12 +475,111 @@ impl GitHubEnricher {
 
         Self {
             sparql,
-            transport: HttpTransport::new(),
+            transport: HttpTransport::new().with_limiter(
+                HostLimiter::default().with_host("api.github.com", GITHUB_API_INTERVAL),
+            ),
             cache,
             token: github_token,
             github_api_base: "https://api.github.com".to_string(),
             graph_uri: None,
+            ntriples_inputs: Vec::new(),
+            concurrency: DEFAULT_CONCURRENCY,
+            graphql_batch: DEFAULT_GRAPHQL_BATCH,
+            contributors_cache: cache_dir
+                .and_then(|dir| HttpCache::new(dir, "github-contributors").ok()),
+            contributors_ttl: Duration::from_secs(24 * 3600),
+            cache_ttl_min: None,
+            cache_ttl: Duration::from_secs(24 * 3600),
+            contributor_budget: None,
+            stats: EnrichStats::default(),
         }
+    }
+
+    /// Defaults for the fields tests do not set themselves.
+    #[cfg(test)]
+    fn test_defaults() -> Self {
+        Self {
+            sparql: SparqlClient::new("http://127.0.0.1:9"),
+            transport: HttpTransport::new(),
+            cache: None,
+            token: None,
+            github_api_base: String::new(),
+            graph_uri: None,
+            ntriples_inputs: Vec::new(),
+            concurrency: 1,
+            graphql_batch: 1,
+            contributors_cache: None,
+            contributors_ttl: Duration::from_secs(24 * 3600),
+            cache_ttl_min: None,
+            cache_ttl: Duration::from_secs(24 * 3600),
+            contributor_budget: None,
+            stats: EnrichStats::default(),
+        }
+    }
+
+    /// Point at another GitHub API (tests, GitHub Enterprise).
+    pub fn with_github_api_base(mut self, base: &str) -> Self {
+        self.github_api_base = base.trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Read candidate homepages from N-Triples files instead of SPARQL.
+    pub fn with_ntriples_inputs(mut self, paths: Vec<String>) -> Self {
+        self.ntriples_inputs = paths;
+        self
+    }
+
+    /// Requests in flight at once.
+    pub fn with_concurrency(mut self, n: usize) -> Self {
+        self.concurrency = n.max(1);
+        self
+    }
+
+    /// Repositories per GraphQL request (1 disables batching).
+    pub fn with_graphql_batch(mut self, n: usize) -> Self {
+        self.graphql_batch = n.clamp(1, 100);
+        self
+    }
+
+    /// How long GraphQL and REST responses are reused without asking again.
+    pub fn with_cache_ttl_hours(mut self, hours: u64) -> Self {
+        self.cache_ttl = Duration::from_secs(hours * 3600);
+        if let Some(cache) = self.cache.as_mut() {
+            cache.set_ttl(self.cache_ttl);
+        }
+        self
+    }
+
+    /// Spread each repository's TTL between this and the cache TTL.
+    pub fn with_cache_ttl_min_hours(mut self, hours: Option<u64>) -> Self {
+        self.cache_ttl_min = hours.map(|h| Duration::from_secs(h * 3600));
+        self
+    }
+
+    /// The TTL for one cache key: the cache TTL, or a point between the
+    /// minimum and it that is fixed for the key.
+    fn ttl_for(&self, key: &str) -> Duration {
+        let Some(min) = self.cache_ttl_min.filter(|m| *m < self.cache_ttl) else {
+            return self.cache_ttl;
+        };
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(key.as_bytes());
+        let fraction = u16::from_be_bytes([digest[0], digest[1]]) as f64 / u16::MAX as f64;
+        min + (self.cache_ttl - min).mul_f64(fraction)
+    }
+
+    /// How long a contributor list is reused before it is revalidated.
+    pub fn with_contributors_ttl_hours(mut self, hours: u64) -> Self {
+        self.contributors_ttl = Duration::from_secs(hours * 3600);
+        self
+    }
+
+    /// Cap the contributor requests made this run. Past the cap a stale
+    /// cached list is used if there is one, and the repository is
+    /// otherwise left without contributors until a later run.
+    pub fn with_max_contributor_requests(mut self, max: Option<usize>) -> Self {
+        self.contributor_budget = max.map(AtomicUsize::new);
+        self
     }
 
     /// Set the graph URI for N-Quads output.
@@ -325,63 +592,300 @@ impl GitHubEnricher {
         let file = File::create(output_path)?;
         let mut writer = NTriplesWriter::new_maybe_graph(file, self.graph_uri.as_deref());
 
-        let homepages = self.sparql.query_github_homepages()?;
+        let homepages = if self.ntriples_inputs.is_empty() {
+            self.sparql.query_github_homepages()?
+        } else {
+            github_homepages_from_ntriples(&self.ntriples_inputs)?
+        };
         eprintln!("Found {} packages with GitHub homepages", homepages.len());
 
-        let mut total_repos = 0;
-        let mut total_triples = 0;
-
-        // Deduplicate by repo (many packages may share the same repo)
-        let mut seen_repos: HashMap<String, bool> = HashMap::new();
-
-        for (pkg_uri, homepage, maintainer_uri) in &homepages {
-            let (owner, repo) = match github_owner_repo(homepage) {
-                Some(pair) => pair,
-                None => continue,
-            };
-
-            let repo_key = format!("{}/{}", owner, repo);
-            if seen_repos.contains_key(&repo_key) {
-                if let Some(maint_uri) = maintainer_uri {
-                    let r_uri = repo_uri(&format!("https://github.com/{owner}/{repo}"));
-                    writer.write_triple(maint_uri, &format!("{PKG}contributesTo"), &r_uri)?;
-                    writer.write_triple(&r_uri, &format!("{PKG}hasContributor"), maint_uri)?;
-                    total_triples += 2;
-                }
+        // One work item per repository, in first-seen order, with every
+        // maintainer of every package that points at it.
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut repos: Vec<RepoWork> = Vec::new();
+        for (_pkg_uri, homepage, maintainer_uri) in &homepages {
+            let Some((owner, repo)) = github_owner_repo(homepage) else {
                 continue;
+            };
+            let key = format!("{owner}/{repo}");
+            let i = *index.entry(key).or_insert_with(|| {
+                repos.push(RepoWork {
+                    owner,
+                    repo,
+                    maintainers: BTreeSet::new(),
+                });
+                repos.len() - 1
+            });
+            if let Some(m) = maintainer_uri {
+                repos[i].maintainers.insert(m.clone());
             }
-            seen_repos.insert(repo_key.clone(), true);
+        }
+        eprintln!(
+            "{} distinct repositories, {} per GraphQL request, {} requests in flight",
+            repos.len(),
+            self.graphql_batch,
+            self.concurrency
+        );
 
-            total_repos += 1;
-            if total_repos % 100 == 0 {
-                eprintln!(
-                    "Progress: {} repos processed, {} triples emitted",
-                    total_repos, total_triples
-                );
+        // Batches are looked up and rendered in parallel, each repository
+        // into its own part; parts are appended in input order, so the
+        // output does not depend on scheduling.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(self.concurrency)
+            .build()
+            .map_err(std::io::Error::other)?;
+        let proto = writer.part();
+        let done = AtomicUsize::new(0);
+        let rendered: Vec<Vec<(NTriplesWriter<Vec<u8>>, Result<usize>)>> = pool.install(|| {
+            repos
+                .par_chunks(self.graphql_batch)
+                .map(|chunk| {
+                    let lookups = self.fetch_repos_graphql(chunk);
+                    let parts = chunk
+                        .iter()
+                        .zip(lookups)
+                        .map(|(work, lookup)| {
+                            let mut part = proto.part();
+                            let result = self.render_repo(&mut part, work, lookup);
+                            (part, result)
+                        })
+                        .collect();
+                    let n = done.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+                    if n / 500 != (n - chunk.len()) / 500 {
+                        eprintln!("Progress: {}/{} repos", n, repos.len());
+                    }
+                    parts
+                })
+                .collect()
+        });
+
+        let mut total_triples = 0;
+        for (work, (part, result)) in repos.iter().zip(rendered.into_iter().flatten()) {
+            let duplicates = writer.absorb(part)?;
+            match result {
+                Ok(n) => total_triples += n - duplicates,
+                Err(e) => eprintln!("  Error processing {}/{}: {}", work.owner, work.repo, e),
             }
-
-            // Emit maintainer links unconditionally (repo URI is deterministic)
-            if let Some(maint_uri) = maintainer_uri {
-                let r_uri = repo_uri(&format!("https://github.com/{owner}/{repo}"));
-                writer.write_triple(maint_uri, &format!("{PKG}contributesTo"), &r_uri)?;
-                writer.write_triple(&r_uri, &format!("{PKG}hasContributor"), maint_uri)?;
-                total_triples += 2;
-            }
-
-            match self.process_repo(&mut writer, &owner, &repo, pkg_uri) {
-                Ok(triples) => {
-                    total_triples += triples;
-                    let url = format!("https://github.com/{owner}/{repo}");
-                    writer.write_literal(&repo_uri(&url), &format!("{VCS}repositoryURL"), &url)?;
-                    total_triples += 1;
-                }
-                Err(e) => eprintln!("  Error processing {}/{}: {}", owner, repo, e),
-            }
-
         }
 
+        let st = &self.stats;
+        eprintln!(
+            "GraphQL: {} requests, {} repos fetched, {} from cache; contributors: {} fetched, {} from cache, {} skipped (budget); {}",
+            st.graphql_requests.load(Ordering::Relaxed),
+            st.graphql_fetched.load(Ordering::Relaxed),
+            st.graphql_cached.load(Ordering::Relaxed),
+            st.contributors_fetched.load(Ordering::Relaxed),
+            st.contributors_cached.load(Ordering::Relaxed),
+            st.contributors_skipped.load(Ordering::Relaxed),
+            self.transport.stats()
+        );
+
         writer.flush()?;
-        Ok((total_repos, total_triples))
+        Ok((repos.len(), total_triples))
+    }
+
+    /// Everything the full-corpus run emits for one repository: maintainer
+    /// links, the repository's own triples, and its URL once those succeed.
+    ///
+    /// On error the maintainer links already rendered are kept, as they
+    /// were when this was written straight to the output file.
+    fn render_repo<W: std::io::Write>(
+        &self,
+        writer: &mut NTriplesWriter<W>,
+        work: &RepoWork,
+        lookup: GraphQlLookup,
+    ) -> Result<usize> {
+        let url = format!("https://github.com/{}/{}", work.owner, work.repo);
+        let r_uri = repo_uri(&url);
+        let mut triples = 0;
+        // Maintainer links are emitted unconditionally (the repo URI is
+        // deterministic).
+        for maint_uri in &work.maintainers {
+            writer.write_triple(maint_uri, &format!("{PKG}contributesTo"), &r_uri)?;
+            writer.write_triple(&r_uri, &format!("{PKG}hasContributor"), maint_uri)?;
+            triples += 2;
+        }
+        triples += self.process_repo_prefetched(writer, &work.owner, &work.repo, lookup)?;
+        writer.write_literal(&r_uri, &format!("{VCS}repositoryURL"), &url)?;
+        Ok(triples + 1)
+    }
+
+    /// Look up a batch of repositories: cached ones from the cache, the
+    /// rest with as few GraphQL requests as possible. Results come back in
+    /// the order of `repos`.
+    fn fetch_repos_graphql(&self, repos: &[RepoWork]) -> Vec<GraphQlLookup> {
+        let mut results: Vec<Option<GraphQlLookup>> = repos
+            .iter()
+            .map(|w| {
+                let cached = self.cached_repo_graphql(&w.owner, &w.repo);
+                if cached.is_some() {
+                    self.stats.graphql_cached.fetch_add(1, Ordering::Relaxed);
+                }
+                cached
+            })
+            .collect();
+        let missing: Vec<usize> = (0..repos.len()).filter(|&i| results[i].is_none()).collect();
+        if !missing.is_empty() {
+            let wanted: Vec<&RepoWork> = missing.iter().map(|&i| &repos[i]).collect();
+            for (i, lookup) in missing.into_iter().zip(self.fetch_graphql_batch(&wanted)) {
+                results[i] = Some(lookup);
+            }
+        }
+        results.into_iter().map(|r| r.unwrap()).collect()
+    }
+
+    /// The cached GraphQL lookup for a repository, if any.
+    fn cached_repo_graphql(&self, owner: &str, repo: &str) -> Option<GraphQlLookup> {
+        let cached = self.cached_get(&format!("graphql:{}/{}", owner, repo))?;
+        if Self::is_negative_cache(&cached) {
+            let error = cached
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            return Some(Err(format!("Cached failure: {}", error)));
+        }
+        Some(
+            serde_json::from_value::<GraphQlResponse>(cached)
+                .map_err(|e| format!("Cache deserialize error: {}", e))
+                .and_then(|r| {
+                    r.data
+                        .repository
+                        .ok_or_else(|| "Repository not found (cached)".to_string())
+                })
+                .map(|repo| (repo, None)),
+        )
+    }
+
+    /// One GraphQL request for every repository in `repos`. A request that
+    /// fails as a whole (a timeout on a heavy batch, a 502) is split in two
+    /// and retried, down to single repositories.
+    fn fetch_graphql_batch(&self, repos: &[&RepoWork]) -> Vec<GraphQlLookup> {
+        if repos.len() == 1 {
+            self.stats.graphql_requests.fetch_add(1, Ordering::Relaxed);
+            self.stats.graphql_fetched.fetch_add(1, Ordering::Relaxed);
+            return vec![self.fetch_repo_graphql(&repos[0].owner, &repos[0].repo)];
+        }
+
+        let mut variables = serde_json::Map::new();
+        for (i, w) in repos.iter().enumerate() {
+            variables.insert(format!("o{i}"), w.owner.clone().into());
+            variables.insert(format!("n{i}"), w.repo.clone().into());
+        }
+        let body = serde_json::json!({
+            "query": batch_repo_query(repos.len()),
+            "variables": variables,
+        });
+        self.stats.graphql_requests.fetch_add(1, Ordering::Relaxed);
+        let response = match self.graphql_post(&body) {
+            Ok(v) if v.get("data").map_or(false, |d| d.is_object()) => v,
+            Ok(v) => {
+                eprintln!(
+                    "  GraphQL batch of {} returned no data ({}), splitting",
+                    repos.len(),
+                    v.get("errors").map(|e| e.to_string()).unwrap_or_default()
+                );
+                return self.split_batch(repos);
+            }
+            // Splitting a rate-limited batch only multiplies the requests
+            // that are being refused; the transport has already waited out
+            // what GitHub asked for.
+            Err(e) if e.contains("rate limit") => {
+                eprintln!("  GraphQL batch of {} rate limited ({})", repos.len(), e);
+                return repos.iter().map(|_| Err(e.clone())).collect();
+            }
+            Err(e) => {
+                eprintln!("  GraphQL batch of {} failed ({}), splitting", repos.len(), e);
+                return self.split_batch(repos);
+            }
+        };
+        self.stats
+            .graphql_fetched
+            .fetch_add(repos.len(), Ordering::Relaxed);
+
+        let data = &response["data"];
+        if let Ok(rl) = serde_json::from_value::<GraphQlRateLimit>(data["rateLimit"].clone()) {
+            if rl.remaining < 100 {
+                eprintln!(
+                    "  CRITICAL: GraphQL rate limit low: {}/{} remaining",
+                    rl.remaining, rl.limit
+                );
+            }
+        }
+        // Errors carry the alias they belong to as the first path element.
+        let mut errors: HashMap<String, Vec<String>> = HashMap::new();
+        for e in response["errors"].as_array().into_iter().flatten() {
+            if let Some(alias) = e["path"].get(0).and_then(|p| p.as_str()) {
+                errors
+                    .entry(alias.to_string())
+                    .or_default()
+                    .push(e["message"].as_str().unwrap_or("unknown").to_string());
+            }
+        }
+
+        repos
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let alias = format!("r{i}");
+                let cache_key = format!("graphql:{}/{}", w.owner, w.repo);
+                let value = &data[alias.as_str()];
+                if value.is_null() {
+                    // The same negative entries a single query leaves.
+                    let err_msg = match errors.get(&alias) {
+                        Some(messages) => format!("GraphQL errors: {}", messages.join(", ")),
+                        None => "Repository not found".to_string(),
+                    };
+                    self.cache_put(&cache_key, &Self::negative_cache_value(&err_msg));
+                    // A repository GraphQL cannot resolve is one REST
+                    // answers 404 for; record that answer instead of asking
+                    // REST to confirm it in the fallback.
+                    if err_msg == "Repository not found" || err_msg.contains("Could not resolve") {
+                        let api_url =
+                            format!("{}/repos/{}/{}", self.github_api_base, w.owner, w.repo);
+                        if self.cached_get(&api_url).is_none() {
+                            self.cache_put(&api_url, &Self::negative_cache_value("404 Not Found"));
+                        }
+                    }
+                    return Err(err_msg);
+                }
+                let repo: GraphQlRepository = serde_json::from_value(value.clone())
+                    .map_err(|e| format!("JSON parse error: {}", e))?;
+                // Cached in the single-query shape, so either path reads it.
+                let single = serde_json::json!({ "data": { "repository": value }, "errors": null });
+                self.cache_put(&cache_key, &single);
+                Ok((repo, None))
+            })
+            .collect()
+    }
+
+    fn split_batch(&self, repos: &[&RepoWork]) -> Vec<GraphQlLookup> {
+        let (a, b) = repos.split_at(repos.len() / 2);
+        let mut out = self.fetch_graphql_batch(a);
+        out.extend(self.fetch_graphql_batch(b));
+        out
+    }
+
+    /// POST a GraphQL body and parse the JSON response.
+    fn graphql_post(
+        &self,
+        body: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let graphql_url = format!("{}/graphql", self.github_api_base);
+        let auth;
+        let mut headers: Vec<(&str, &str)> = vec![
+            ("Accept", "application/json"),
+            ("Content-Type", "application/json"),
+        ];
+        if let Some(ref token) = self.token {
+            auth = format!("Bearer {}", token);
+            headers.push(("Authorization", &auth));
+        }
+        let body = serde_json::to_vec(body).map_err(|e| format!("JSON serialize error: {}", e))?;
+        let response = self
+            .transport
+            .post(&graphql_url, &headers, body)
+            .map_err(|e| format!("Request error: {}", e))?;
+        serde_json::from_slice(&response.bytes).map_err(|e| format!("JSON parse error: {}", e))
     }
 
     /// Incremental enrichment with bounded batch size and internal GSP loading.
@@ -552,15 +1056,29 @@ impl GitHubEnricher {
         serde_json::json!({"_negative_cache": true, "error": error})
     }
 
-    fn process_repo(
+    fn process_repo<W: std::io::Write>(
         &self,
-        writer: &mut NTriplesWriter,
+        writer: &mut NTriplesWriter<W>,
         owner: &str,
         repo_name: &str,
         _pkg_uri: &str,
     ) -> Result<usize> {
         // Try GraphQL first (1 request for repo + languages)
-        match self.fetch_repo_graphql(owner, repo_name) {
+        let graphql = self.fetch_repo_graphql(owner, repo_name);
+        self.process_repo_prefetched(writer, owner, repo_name, graphql)
+    }
+
+    /// [`Self::process_repo`] with the GraphQL lookup already done (by a
+    /// batch query or from the cache). A failed lookup falls back to REST
+    /// exactly as a single query would.
+    fn process_repo_prefetched<W: std::io::Write>(
+        &self,
+        writer: &mut NTriplesWriter<W>,
+        owner: &str,
+        repo_name: &str,
+        graphql: GraphQlLookup,
+    ) -> Result<usize> {
+        match graphql {
             Ok((graphql_data, rate_limit)) => {
                 // Log rate limit status
                 if let Some(rl) = &rate_limit {
@@ -821,7 +1339,7 @@ impl GitHubEnricher {
     }
 
     fn cached_get(&self, url: &str) -> Option<serde_json::Value> {
-        self.cache.as_ref()?.get(url)
+        self.cache.as_ref()?.get_max_age(url, self.ttl_for(url))
     }
 
     fn cache_put(&self, url: &str, data: &serde_json::Value) {
@@ -834,9 +1352,9 @@ impl GitHubEnricher {
     ///
     /// Returns the number of triples emitted (always 7: type, issueType, rawValue,
     /// detectedBy, field, severity, detectedAt).
-    fn emit_dq_issue(
+    fn emit_dq_issue<W: std::io::Write>(
         &self,
-        writer: &mut NTriplesWriter,
+        writer: &mut NTriplesWriter<W>,
         raw_url: &str,
         issue_type: &str,
         field: &str,
@@ -863,9 +1381,9 @@ impl GitHubEnricher {
     /// Emit RDF triples from GraphQL repository data.
     ///
     /// Preserves the same RDF emission semantics as the REST path.
-    fn emit_from_graphql(
+    fn emit_from_graphql<W: std::io::Write>(
         &self,
-        writer: &mut NTriplesWriter,
+        writer: &mut NTriplesWriter<W>,
         owner: &str,
         repo_name: &str,
         graphql_data: GraphQlRepository,
@@ -1136,9 +1654,9 @@ impl GitHubEnricher {
     /// Returns structured GraphQL repository data or error on request/parse failure.
     /// Cache key: `graphql:{owner}/{repo}`
     /// Emit contributor identity entities from REST /contributors data.
-    fn emit_contributors(
+    fn emit_contributors<W: std::io::Write>(
         &self,
-        writer: &mut NTriplesWriter,
+        writer: &mut NTriplesWriter<W>,
         owner: &str,
         repo_name: &str,
         contributors: &[GitHubContributor],
@@ -1237,7 +1755,7 @@ impl GitHubEnricher {
         });
 
         let graphql_body = serde_json::json!({
-            "query": GRAPHQL_REPO_QUERY,
+            "query": single_repo_query(),
             "variables": variables
         });
 
@@ -1299,7 +1817,10 @@ impl GitHubEnricher {
         // Check cache first
         if let Some(cached) = self.cached_get(&cache_key) {
             match serde_json::from_value::<Vec<GitHubContributor>>(cached) {
-                Ok(contributors) => return contributors,
+                Ok(contributors) => {
+                    self.stats.contributors_cached.fetch_add(1, Ordering::Relaxed);
+                    return contributors;
+                }
                 Err(e) => eprintln!("  Contributors cache deserialize error: {}", e),
             }
         }
@@ -1316,11 +1837,17 @@ impl GitHubEnricher {
             headers.push(("Authorization", &auth));
         }
 
-        match self.transport.get_with(&url, &headers, None) {
-            Ok(response) => {
-                match serde_json::from_slice::<Vec<GitHubContributor>>(&response.bytes) {
+        let parse = |bytes: &[u8]| serde_json::from_slice::<Vec<GitHubContributor>>(bytes);
+
+        let Some(http_cache) = &self.contributors_cache else {
+            if !self.take_contributor_budget() {
+                self.stats.contributors_skipped.fetch_add(1, Ordering::Relaxed);
+                return Vec::new();
+            }
+            self.stats.contributors_fetched.fetch_add(1, Ordering::Relaxed);
+            return match self.transport.get_with(&url, &headers, None) {
+                Ok(response) => match parse(&response.bytes) {
                     Ok(contributors) => {
-                        // Cache the response
                         if let Ok(value) = serde_json::to_value(&contributors) {
                             self.cache_put(&cache_key, &value);
                         }
@@ -1330,12 +1857,62 @@ impl GitHubEnricher {
                         eprintln!("  Contributors parse error for {}/{}: {}", owner, repo, e);
                         Vec::new()
                     }
+                },
+                Err(e) => {
+                    eprintln!("  Contributors request error for {}/{}: {}", owner, repo, e);
+                    Vec::new()
+                }
+            };
+        };
+
+        // A fresh entry needs no request at all.
+        if let Ok(Some(entry)) = http_cache.get_fresh(&url) {
+            if entry.status_code == 200 {
+                if let Ok(contributors) = parse(&entry.body) {
+                    self.stats.contributors_cached.fetch_add(1, Ordering::Relaxed);
+                    return contributors;
                 }
             }
+        }
+        // Out of budget: an old list beats none, and the next run, with a
+        // fresh budget, revalidates it.
+        if !self.take_contributor_budget() {
+            self.stats.contributors_skipped.fetch_add(1, Ordering::Relaxed);
+            return http_cache
+                .get_stale(&url)
+                .ok()
+                .flatten()
+                .filter(|e| e.status_code == 200)
+                .and_then(|e| parse(&e.body).ok())
+                .unwrap_or_default();
+        }
+        // Expired or missing: revalidate with the stored ETag. A 304 is
+        // free against GitHub's rate limit and costs no transfer.
+        let fetcher = CachedFetcher::new(http_cache.clone(), self.contributors_ttl, false);
+        let validate = |b: &[u8]| parse(b).map(|_| ()).map_err(|e| e.to_string());
+        let outcome = fetcher.fetch(&url, Some(self.contributors_ttl), &validate, |u, etag| {
+            self.transport.get_with(u, &headers, etag)
+        });
+        self.stats.contributors_fetched.fetch_add(1, Ordering::Relaxed);
+        match outcome.result {
+            Ok(bytes) => parse(&bytes).unwrap_or_else(|e| {
+                eprintln!("  Contributors parse error for {}/{}: {}", owner, repo, e);
+                Vec::new()
+            }),
             Err(e) => {
                 eprintln!("  Contributors request error for {}/{}: {}", owner, repo, e);
                 Vec::new()
             }
+        }
+    }
+
+    /// Claim one contributor request from the run's budget.
+    fn take_contributor_budget(&self) -> bool {
+        match &self.contributor_budget {
+            None => true,
+            Some(left) => left
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok(),
         }
     }
 }
@@ -1393,6 +1970,7 @@ mod tests {
             token: None,
             github_api_base: server.url(),
             graph_uri: None,
+            ..GitHubEnricher::test_defaults()
         };
 
         let temp_file = NamedTempFile::new().unwrap();
@@ -1494,6 +2072,7 @@ mod tests {
             token: None,
             github_api_base: server.url(),
             graph_uri: None,
+            ..GitHubEnricher::test_defaults()
         };
 
         let temp_file = NamedTempFile::new().unwrap();
@@ -1774,6 +2353,7 @@ mod tests {
             token: Some("test-token".to_string()),
             github_api_base: server.url(),
             graph_uri: None,
+            ..GitHubEnricher::test_defaults()
         };
 
         // Should successfully fetch via GraphQL
@@ -1821,6 +2401,7 @@ mod tests {
             token: None,
             github_api_base: server.url(),
             graph_uri: None,
+            ..GitHubEnricher::test_defaults()
         };
 
         let temp_file = NamedTempFile::new().unwrap();
@@ -1855,6 +2436,7 @@ mod tests {
             token: Some("test-token".to_string()),
             github_api_base: server.url(),
             graph_uri: None,
+            ..GitHubEnricher::test_defaults()
         };
 
         // First call - should hit GraphQL API
@@ -1968,6 +2550,7 @@ mod tests {
             token: None,
             github_api_base: server.url(),
             graph_uri: None,
+            ..GitHubEnricher::test_defaults()
         };
 
         // Process via GraphQL path
@@ -2142,6 +2725,7 @@ mod tests {
             token: None,
             github_api_base: server.url(),
             graph_uri: None,
+            ..GitHubEnricher::test_defaults()
         };
 
         let temp_file = NamedTempFile::new().unwrap();
@@ -2171,6 +2755,7 @@ mod tests {
             token: None,
             github_api_base: server.url(),
             graph_uri: None,
+            ..GitHubEnricher::test_defaults()
         };
 
         let temp_file = NamedTempFile::new().unwrap();
@@ -2251,6 +2836,7 @@ mod tests {
             token: Some("test-token".to_string()),
             github_api_base: server.url(),
             graph_uri: None,
+            ..GitHubEnricher::test_defaults()
         };
 
         // First call: should hit API and get not-found
@@ -2294,6 +2880,7 @@ mod tests {
             token: Some("test-token".to_string()),
             github_api_base: server.url(),
             graph_uri: None,
+            ..GitHubEnricher::test_defaults()
         };
 
         // First call: hits API
@@ -2332,6 +2919,7 @@ mod tests {
             token: None,
             github_api_base: server.url(),
             graph_uri: None,
+            ..GitHubEnricher::test_defaults()
         };
 
         let temp_file = NamedTempFile::new().unwrap();
@@ -2354,4 +2942,176 @@ mod tests {
         // REST API only called once
         rest_mock.assert();
     }
+
+    /// Collector output naming two GitHub homepages, one with a maintainer.
+    fn write_homepages(dir: &std::path::Path) -> String {
+        let path = dir.join("in.nt");
+        std::fs::write(
+            &path,
+            concat!(
+                "<http://p/a> <https://purl.org/packagegraph/ontology/core#homepage> \"https://github.com/test/a\" .\n",
+                "<http://p/a> <https://purl.org/packagegraph/ontology/core#maintainedBy> <http://m/1> .\n",
+                "<http://p/b> <https://purl.org/packagegraph/ontology/core#homepage> \"https://github.com/test/b\" <http://g> .\n",
+                "<http://p/c> <https://purl.org/packagegraph/ontology/core#homepage> \"https://example.org/c\" .\n",
+            ),
+        )
+        .unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    fn batch_enricher(server: &mockito::Server, input: String, cache: Option<&str>) -> GitHubEnricher {
+        GitHubEnricher::new(&server.url(), Some("t".into()), cache, None, SparqlAuth::default(), SparqlBackend::Fuseki)
+            .with_ntriples_inputs(vec![input])
+            .with_graphql_batch(25)
+            .with_concurrency(2)
+            .with_github_api_base(&server.url())
+    }
+
+    const BATCH_RESPONSE: &str = r#"{
+        "data": {
+            "rateLimit": {"cost": 1, "limit": 5000, "remaining": 4999, "nodeCount": 160},
+            "r0": {"url": "https://github.com/test/a", "stargazerCount": 7},
+            "r1": null
+        },
+        "errors": [{"type": "NOT_FOUND", "path": ["r1"], "message": "Could not resolve to a Repository with the name 'test/b'."}]
+    }"#;
+
+    #[test]
+    fn homepages_are_read_from_ntriples_like_the_sparql_query_returns_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rows = github_homepages_from_ntriples(&[write_homepages(tmp.path())]).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("http://p/a".into(), "https://github.com/test/a".into(), Some("http://m/1".into())),
+                ("http://p/b".into(), "https://github.com/test/b".into(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn gzipped_ntriples_are_read_too() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = std::fs::read(write_homepages(tmp.path())).unwrap();
+        let gz_path = tmp.path().join("in.nt.gz");
+        let mut gz = flate2::write::GzEncoder::new(File::create(&gz_path).unwrap(), flate2::Compression::fast());
+        gz.write_all(&plain).unwrap();
+        gz.finish().unwrap();
+        let rows = github_homepages_from_ntriples(&[gz_path.to_str().unwrap().to_string()]).unwrap();
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn a_literal_is_unescaped() {
+        assert_eq!(parse_plain_literal(r#""a\"b\\c" ."#), Some("a\"b\\c".to_string()));
+        assert_eq!(parse_plain_literal(r#""unterminated"#), None);
+    }
+
+    #[test]
+    fn repositories_are_looked_up_in_one_graphql_request() {
+        let mut server = mockito::Server::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let input = write_homepages(tmp.path());
+        let graphql = server
+            .mock("POST", "/graphql")
+            .match_body(mockito::Matcher::Regex("r1: repository".into()))
+            .with_body(BATCH_RESPONSE)
+            .expect(1)
+            .create();
+        let contributors = server
+            .mock("GET", "/repos/test/a/contributors?per_page=30")
+            .with_body(r#"[{"login": "alice", "contributions": 3, "type": "User"}]"#)
+            .expect(1)
+            .create();
+        // GraphQL already said test/b does not exist: no REST confirmation.
+        let rest_b = server.mock("GET", "/repos/test/b").expect(0).create();
+        let cache = tmp.path().join("cache");
+        let out = tmp.path().join("out.nt");
+
+        let enricher = batch_enricher(&server, input.clone(), Some(cache.to_str().unwrap()));
+        let (repos, _) = enricher.enrich(out.to_str().unwrap()).unwrap();
+
+        assert_eq!(repos, 2);
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>"), "{text}");
+        assert!(text.contains("alice"), "{text}");
+        assert!(text.contains("<http://m/1> <https://purl.org/packagegraph/ontology/core#contributesTo>"));
+        assert!(text.contains("\"not-found\""), "{text}");
+        graphql.assert();
+        contributors.assert();
+        rest_b.assert();
+
+        // A second run inside the TTL is answered entirely from the cache,
+        // and produces the same output.
+        server.reset();
+        let none = server.mock("POST", "/graphql").expect(0).create();
+        let out2 = tmp.path().join("out2.nt");
+        batch_enricher(&server, input, Some(cache.to_str().unwrap()))
+            .enrich(out2.to_str().unwrap())
+            .unwrap();
+        none.assert();
+        assert_eq!(text, std::fs::read_to_string(&out2).unwrap());
+    }
+
+    #[test]
+    fn an_exhausted_contributor_budget_makes_no_request() {
+        let mut server = mockito::Server::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let input = write_homepages(tmp.path());
+        server.mock("POST", "/graphql").with_body(BATCH_RESPONSE).create();
+        let contributors = server
+            .mock("GET", mockito::Matcher::Regex("/contributors".into()))
+            .expect(0)
+            .create();
+        let out = tmp.path().join("out.nt");
+        batch_enricher(&server, input, None)
+            .with_max_contributor_requests(Some(0))
+            .enrich(out.to_str().unwrap())
+            .unwrap();
+        contributors.assert();
+    }
+
+    #[test]
+    fn a_failing_batch_is_split_down_to_single_queries() {
+        let mut server = mockito::Server::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let input = write_homepages(tmp.path());
+        let batch = server
+            .mock("POST", "/graphql")
+            .match_body(mockito::Matcher::Regex("RepoBatch".into()))
+            .with_status(400)
+            .expect(1)
+            .create();
+        let single = server
+            .mock("POST", "/graphql")
+            .match_body(mockito::Matcher::Regex("RepoEnrichment".into()))
+            .with_body(r#"{"data": {"repository": {"url": "https://github.com/test/x"}}}"#)
+            .expect(2)
+            .create();
+        server
+            .mock("GET", mockito::Matcher::Regex("/contributors".into()))
+            .with_body("[]")
+            .create();
+        let out = tmp.path().join("out.nt");
+        batch_enricher(&server, input, None).enrich(out.to_str().unwrap()).unwrap();
+        batch.assert();
+        single.assert();
+    }
+
+
+    #[test]
+    fn spread_ttls_stay_within_bounds_and_differ_by_key() {
+        let e = GitHubEnricher::test_defaults()
+            .with_cache_ttl_hours(28 * 24)
+            .with_cache_ttl_min_hours(Some(7 * 24));
+        let ttls: Vec<Duration> = (0..200).map(|i| e.ttl_for(&format!("graphql:o/r{i}"))).collect();
+        assert!(ttls.iter().all(|t| *t >= Duration::from_secs(7 * 24 * 3600)));
+        assert!(ttls.iter().all(|t| *t <= Duration::from_secs(28 * 24 * 3600)));
+        assert!(ttls.iter().collect::<std::collections::BTreeSet<_>>().len() > 100);
+        assert_eq!(e.ttl_for("graphql:o/r1"), e.ttl_for("graphql:o/r1"));
+        let plain = GitHubEnricher::test_defaults().with_cache_ttl_hours(24);
+        assert_eq!(plain.ttl_for("graphql:o/r1"), Duration::from_secs(24 * 3600));
+    }
+
 }

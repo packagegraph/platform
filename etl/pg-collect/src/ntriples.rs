@@ -56,6 +56,17 @@ pub struct NTriplesWriter<W: Write = File> {
     purl_seen: std::collections::HashMap<[u8; 32], [u8; 32]>,
     /// Pre-formatted line suffix: " ." for N-Triples, " <graph_uri> ." for N-Quads.
     line_suffix: String,
+    /// Set on a part writer (see [`Self::part`]): `write_*_once` calls are
+    /// recorded here instead of written, so the dedup can be decided against
+    /// the whole output file when the part is absorbed.
+    deferred_once: Option<Vec<DeferredOnce>>,
+}
+
+/// A `write_*_once` call recorded by a part writer, replayed on absorb.
+enum DeferredOnce {
+    Triple(String, String, String),
+    Literal(String, String, String),
+    DateTime(String, String, String),
 }
 
 impl NTriplesWriter<Vec<u8>> {
@@ -82,7 +93,90 @@ impl<W: Write> NTriplesWriter<W> {
             def_seen: std::collections::HashSet::new(),
             purl_seen: std::collections::HashMap::new(),
             line_suffix: " .".to_string(),
+            deferred_once: None,
         }
+    }
+
+    /// An in-memory writer producing lines in this writer's format (same
+    /// graph term), for rendering one unit of work on another thread.
+    ///
+    /// Ordinary writes go straight into the part's buffer. Calls that are
+    /// deduplicated per output file (`write_*_once`) cannot be decided by a
+    /// part on its own, so they are recorded and settled by [`Self::absorb`]
+    /// against this writer's state, which keeps the output identical to
+    /// writing everything here directly.
+    pub fn part(&self) -> NTriplesWriter<Vec<u8>> {
+        NTriplesWriter {
+            writer: BufWriter::new(Vec::new()),
+            skipped_invalid_iri: 0,
+            auto_inverses: 0,
+            def_seen: std::collections::HashSet::new(),
+            purl_seen: std::collections::HashMap::new(),
+            line_suffix: self.line_suffix.clone(),
+            deferred_once: Some(Vec::new()),
+        }
+    }
+
+    /// Append a part produced by [`Self::part`]. Returns how many of the
+    /// part's `write_*_once` calls turned out to be duplicates of lines this
+    /// file already holds -- the part counted them as written, so a caller
+    /// keeping a triple tally subtracts this.
+    ///
+    /// PURL consistency is checked across parts exactly as it would have been
+    /// for direct writes: a subject given two different PURLs is an error.
+    pub fn absorb(&mut self, part: NTriplesWriter<Vec<u8>>) -> Result<usize> {
+        let NTriplesWriter {
+            writer,
+            skipped_invalid_iri,
+            auto_inverses,
+            purl_seen,
+            deferred_once,
+            ..
+        } = part;
+        for (subject, value) in &purl_seen {
+            match self.purl_seen.get(subject) {
+                Some(previous) if previous != value => {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "conflicting PURLs for one subject across output parts",
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    self.purl_seen.insert(*subject, *value);
+                }
+            }
+        }
+        let bytes = writer.into_inner().map_err(|e| e.into_error())?;
+        self.writer.write_all(&bytes)?;
+        self.skipped_invalid_iri += skipped_invalid_iri;
+        self.auto_inverses += auto_inverses;
+
+        let mut duplicates = 0;
+        for call in deferred_once.unwrap_or_default() {
+            let written = match call {
+                DeferredOnce::Triple(s, p, o) => self.write_triple_once(&s, &p, &o)?,
+                DeferredOnce::Literal(s, p, v) => self.write_literal_once(&s, &p, &v)?,
+                DeferredOnce::DateTime(s, p, v) => self.write_datetime_once(&s, &p, &v)?,
+            };
+            if !written {
+                duplicates += 1;
+            }
+        }
+        Ok(duplicates)
+    }
+
+    /// Record a `write_*_once` call on a part writer. Returns `true` if the
+    /// call was deferred (the caller must not write it now). Within one part
+    /// a repeat is still dropped immediately, so the deferred list stays as
+    /// small as the part's distinct definitions.
+    fn defer_once(&mut self, key: &str, call: impl FnOnce() -> DeferredOnce) -> Option<bool> {
+        let deferred = self.deferred_once.as_mut()?;
+        if !self.def_seen.insert(key.to_string()) {
+            return Some(false);
+        }
+        deferred.push(call());
+        Some(true)
     }
 
     /// Write a triple, but only if this exact (subject, predicate, object) has not
@@ -95,6 +189,11 @@ impl<W: Write> NTriplesWriter<W> {
     /// distinct per subject and deduping them only wastes memory.
     pub fn write_triple_once(&mut self, subject: &str, predicate: &str, object: &str) -> Result<bool> {
         let key = format!("{subject}\u{1}{predicate}\u{1}{object}");
+        if let Some(r) = self.defer_once(&key, || {
+            DeferredOnce::Triple(subject.into(), predicate.into(), object.into())
+        }) {
+            return Ok(r);
+        }
         if !self.def_seen.insert(key) {
             return Ok(false);
         }
@@ -107,6 +206,11 @@ impl<W: Write> NTriplesWriter<W> {
     pub fn write_literal_once(&mut self, subject: &str, predicate: &str, value: &str) -> Result<bool> {
         // The leading '"' distinguishes literal keys from URI-object keys.
         let key = format!("{subject}\u{1}{predicate}\u{1}\"{value}");
+        if let Some(r) = self.defer_once(&key, || {
+            DeferredOnce::Literal(subject.into(), predicate.into(), value.into())
+        }) {
+            return Ok(r);
+        }
         if !self.def_seen.insert(key) {
             return Ok(false);
         }
@@ -121,6 +225,11 @@ impl<W: Write> NTriplesWriter<W> {
         // URI-object keys, so an identical string value written via a
         // different write_*_once method never collides with this one.
         let key = format!("{subject}\u{1}{predicate}\u{1}dt:{value}");
+        if let Some(r) = self.defer_once(&key, || {
+            DeferredOnce::DateTime(subject.into(), predicate.into(), value.into())
+        }) {
+            return Ok(r);
+        }
         if !self.def_seen.insert(key) {
             return Ok(false);
         }
@@ -329,6 +438,7 @@ impl NTriplesWriter<File> {
             def_seen: std::collections::HashSet::new(),
             purl_seen: std::collections::HashMap::new(),
             line_suffix: format!(" <{}> .", graph_uri),
+            deferred_once: None,
         }
     }
 
@@ -1061,5 +1171,56 @@ mod tests {
             "<https://ex.org/s> <https://ex.org/p> \"val\" <https://example.org/graph> .\n"
         );
         Ok(())
+    }
+
+    #[test]
+    fn absorbed_parts_match_writing_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        let direct_path = dir.path().join("direct.nq");
+        let parts_path = dir.path().join("parts.nq");
+
+        let write = |w: &mut dyn FnMut(&str, &str, &str) -> Result<bool>| {
+            w("http://e/a", "http://e/p", "http://e/T").unwrap();
+            w("http://e/b", "http://e/p", "http://e/T").unwrap();
+        };
+        {
+            let mut direct =
+                NTriplesWriter::with_graph(File::create(&direct_path).unwrap(), "http://g".into());
+            for _ in 0..2 {
+                direct.write_literal("http://e/a", "http://e/name", "a").unwrap();
+                write(&mut |s, p, o| direct.write_triple_once(s, p, o));
+            }
+        }
+        let mut duplicates = 0;
+        {
+            let mut out =
+                NTriplesWriter::with_graph(File::create(&parts_path).unwrap(), "http://g".into());
+            for _ in 0..2 {
+                let mut part = out.part();
+                part.write_literal("http://e/a", "http://e/name", "a").unwrap();
+                write(&mut |s, p, o| part.write_triple_once(s, p, o));
+                duplicates += out.absorb(part).unwrap();
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(&direct_path).unwrap(),
+            std::fs::read_to_string(&parts_path).unwrap()
+        );
+        // The second part's two definitions were already in the file.
+        assert_eq!(duplicates, 2);
+    }
+
+    #[test]
+    fn absorbing_a_part_with_a_conflicting_purl_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = NTriplesWriter::new(File::create(dir.path().join("o.nt")).unwrap());
+        let purl = format!("{PKG}purl");
+        let xsd = "http://www.w3.org/2001/XMLSchema#anyURI";
+        let mut first = out.part();
+        first.write_typed_literal("http://e/a", &purl, "pkg:pypi/a@1", xsd).unwrap();
+        out.absorb(first).unwrap();
+        let mut second = out.part();
+        second.write_typed_literal("http://e/a", &purl, "pkg:pypi/a@2", xsd).unwrap();
+        assert!(out.absorb(second).is_err());
     }
 }

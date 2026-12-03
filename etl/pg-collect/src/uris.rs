@@ -120,6 +120,28 @@ pub fn source_uri(distro: &str, release: &str, name: &str, version: &str) -> Str
     )
 }
 
+/// Build the URI of one file uploaded for a package version, e.g. a single
+/// wheel or sdist on PyPI. A version can carry many files (one per
+/// interpreter/ABI/platform), so the filename is what tells them apart;
+/// the version stays in the path so the file sits under the release it
+/// belongs to.
+pub fn distribution_file_uri(
+    distro: &str,
+    release: &str,
+    name: &str,
+    version: &str,
+    filename: &str,
+) -> String {
+    format!(
+        "{DATA}file/{}/{}/{}/{}/{}",
+        encode(distro),
+        encode(release),
+        encode(name),
+        encode(version),
+        encode(filename)
+    )
+}
+
 /// Build a Version URI.
 pub fn version_uri(distro: &str, release: &str, name: &str, version: &str) -> String {
     format!(

@@ -218,6 +218,11 @@ impl FileCache {
         })
     }
 
+    /// Change the time-to-live for entries read from now on.
+    pub fn set_ttl(&mut self, ttl: Duration) {
+        self.ttl = ttl;
+    }
+
     /// Get a cached value by key. Returns None if not cached or expired.
     ///
     /// Check order: local file → Minio (if configured).
@@ -233,10 +238,15 @@ impl FileCache {
     /// `fetched_at`) or a bucket lifecycle rule, plus a decision about the
     /// simultaneous refetch across every collector that would follow.
     pub fn get(&self, key: &str) -> Option<Value> {
+        self.get_max_age(key, self.ttl)
+    }
+
+    /// [`Self::get`] with a TTL for this one lookup instead of the cache's.
+    pub fn get_max_age(&self, key: &str, max_age: Duration) -> Option<Value> {
         let file_path = self.key_path(key);
 
         // Check local cache
-        if let Some(value) = self.read_local(&file_path) {
+        if let Some(value) = self.read_local(&file_path, max_age) {
             return Some(value);
         }
 
@@ -277,12 +287,12 @@ impl FileCache {
         self.cache_dir.join(format!("{}.json", hash))
     }
 
-    fn read_local(&self, path: &Path) -> Option<Value> {
+    fn read_local(&self, path: &Path, ttl: Duration) -> Option<Value> {
         let metadata = fs::metadata(path).ok()?;
         let modified = metadata.modified().ok()?;
         let age = SystemTime::now().duration_since(modified).ok()?;
 
-        if age > self.ttl {
+        if age > ttl {
             return None; // Expired
         }
 

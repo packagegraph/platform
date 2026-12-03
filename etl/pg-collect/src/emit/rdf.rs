@@ -54,8 +54,8 @@ impl Default for EmitPolicy {
 ///
 /// Callers must not additionally write `pkg:packageName` on the identity URI.
 /// The versioned package URI is a different subject and still carries it.
-pub fn write_package_identity(
-    writer: &mut NTriplesWriter,
+pub fn write_package_identity<W: std::io::Write>(
+    writer: &mut NTriplesWriter<W>,
     identity_uri: &str,
     name: &str,
 ) -> Result<usize> {

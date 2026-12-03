@@ -350,6 +350,42 @@ SELECT ?pkg ?cve ?fixed_ver WHERE {
 ORDER BY ?pkg
 ```
 
+**PyPI releases of a project, and the files uploaded for each:**
+
+The PyPI collector emits every release PyPI lists as its own `pypi:PythonPackage`
+(`pkg:isVersionOf` the project identity), and every uploaded file as a
+`pypi:Wheel`, `pypi:Sdist`, or plain `pkg:Package` for legacy formats (eggs,
+Windows installers). A file shares its release's `pkg:Version` node and is
+labelled with its filename. Wheels are also `pkg:BinaryPackage`s
+`pkg:builtFromSource` their release (inverse `pkg:producedBinary`), and carry
+`pypi:wheelTag`, one `pkg:targetPlatformTag` per platform in the tag, and
+`pkg:targetArchitecture` in `uname -m` spelling (`x86_64`, `aarch64`,
+`riscv64`, ...). Every file also has `pkg:downloadURL`, `pkg:packageSize`,
+`pypi:sha256Digest` and `pypi:yanked`. `pg-collect pypi --release-files
+{all,latest,none}` controls how much of this is collected (default `all`).
+```sparql
+PREFIX pypi: <https://purl.org/packagegraph/ontology/pypi#>
+SELECT ?version ?filename WHERE {
+  ?f pkg:isVersionOf <https://packagegraph.github.io/d/pkg/pypi/index/any/numpy> ;
+     pkg:hasVersion/pkg:versionString ?version ;
+     rdfs:label ?filename .
+  { ?f a pypi:Wheel } UNION { ?f a pypi:Sdist }
+}
+ORDER BY ?version ?filename
+```
+
+**PyPI projects that publish a riscv64 wheel, and in which releases:**
+```sparql
+PREFIX pypi: <https://purl.org/packagegraph/ontology/pypi#>
+SELECT ?project (GROUP_CONCAT(DISTINCT ?version) AS ?versions) WHERE {
+  ?f a pypi:Wheel ;
+     pkg:targetArchitecture <https://packagegraph.github.io/d/arch/riscv64> ;
+     pkg:isVersionOf/pkg:identityName ?project ;
+     pkg:hasVersion/pkg:versionString ?version .
+}
+GROUP BY ?project
+```
+
 **Packages where AlmaLinux 9 lags RHEL 9 (potential security-update lag):**
 
 The `derive-rebuild-comparison` deriver writes reified `pkg:RebuildAssessment`

@@ -256,9 +256,31 @@ enum Commands {
         #[arg(long)]
         endpoint: Option<String>,
 
+        /// Maximum dependency depth to spider (0 = seed only, no transitive
+        /// deps). Follows `dependencies` and `optionalDependencies`.
+        #[arg(long, default_value = "2")]
+        max_depth: u32,
+
+        /// Maximum total packages to collect (stops spider when reached)
+        #[arg(long, default_value = "5000")]
+        max_packages: usize,
+
         /// Output file path
         #[arg(short, long, required = true)]
         output: String,
+
+        /// Cache directory for HTTP responses
+        #[arg(long)]
+        cache_dir: Option<String>,
+
+        /// TTL for cached successful responses (hours); past it, a cached
+        /// document is revalidated with a conditional request
+        #[arg(long, default_value = "24")]
+        cache_ttl_hours: u64,
+
+        /// Number of packages fetched in parallel
+        #[arg(long, default_value_t = pg_collect::npm::DEFAULT_FETCH_THREADS)]
+        threads: usize,
     },
 
     /// Collect Python packages from pypi.org
@@ -290,6 +312,21 @@ enum Commands {
         /// TTL for cached successful responses (hours)
         #[arg(long, default_value = "24")]
         cache_ttl_hours: u64,
+
+        /// Which releases to emit, with the files (wheels, sdists, ...)
+        /// uploaded for each: `all` releases, only the `latest` one, or
+        /// `none` (latest release metadata only, no files)
+        #[arg(long, default_value = "all")]
+        release_files: pg_collect::pypi::ReleaseFiles,
+
+        /// Number of packages fetched in parallel
+        #[arg(long, default_value_t = pg_collect::pypi::DEFAULT_FETCH_THREADS)]
+        threads: usize,
+
+        /// Do not validate cached projects against PyPI's simple index; fall
+        /// back to one (conditional) request per project once its TTL expires
+        #[arg(long)]
+        no_serial_index: bool,
     },
 
     /// Collect Rust crates from crates.io
@@ -652,12 +689,6 @@ enum Commands {
         #[arg(long)]
         endpoint: Option<String>,
 
-        /// Maven search API base URL. Used only to resolve unpinned seeds; on a
-        /// transient failure (429/5xx/transport) collection falls back to
-        /// maven-metadata.xml under --repo-base for the rest of the run.
-        #[arg(long, default_value = "https://search.maven.org")]
-        search_base: String,
-
         /// Maven repository base URL
         #[arg(long, default_value = "https://repo1.maven.org/maven2")]
         repo_base: String,
@@ -666,11 +697,14 @@ enum Commands {
         #[arg(short, long, required = true)]
         output: String,
 
-        /// Cache directory for HTTP responses
+        /// Cache directory for HTTP responses. Cached maven-metadata.xml is
+        /// revalidated with its ETag on every use; a cached release POM is
+        /// served without a request.
         #[arg(long)]
         cache_dir: Option<String>,
 
-        /// Force cache refresh (bypass fresh entries, re-fetch from network)
+        /// No effect: Maven decides per document what to revalidate.
+        /// Accepted so existing invocations keep working.
         #[arg(long)]
         cache_refresh: bool,
 
@@ -678,17 +712,13 @@ enum Commands {
         #[arg(long, default_value = "3")]
         max_depth: u32,
 
-        /// Maximum number of seed roots to process
-        #[arg(long, default_value = "10000")]
-        max_roots: usize,
-
         /// Maximum total packages to schedule for fetching
         #[arg(long, default_value = "5000")]
         max_packages: usize,
 
-        /// Courtesy delay between network requests in milliseconds
-        #[arg(long, default_value = "500")]
-        delay_ms: u64,
+        /// Number of roots resolved and POMs fetched in parallel
+        #[arg(long, default_value_t = pg_collect::maven::DEFAULT_FETCH_THREADS)]
+        threads: usize,
     },
 
     /// Collect CPAN distributions from MetaCPAN
@@ -904,8 +934,40 @@ enum Commands {
     /// Enrich package graph with GitHub VCS metadata, language metrics, and license
     EnrichGithub {
         /// Fuseki SPARQL endpoint URL
-        #[arg(long, required = true)]
-        endpoint: String,
+        #[arg(long, required_unless_present = "from_ntriples")]
+        endpoint: Option<String>,
+
+        /// Read package homepages and maintainers from these N-Triples files
+        /// (`.gz` accepted) instead of querying a SPARQL endpoint
+        #[arg(long, num_args = 1.., conflicts_with = "endpoint")]
+        from_ntriples: Vec<String>,
+
+        /// Requests in flight at once
+        #[arg(long, default_value_t = pg_collect::enrich_github::DEFAULT_CONCURRENCY)]
+        concurrency: usize,
+
+        /// Repositories per GraphQL request (1 disables batching)
+        #[arg(long, default_value_t = pg_collect::enrich_github::DEFAULT_GRAPHQL_BATCH)]
+        graphql_batch: usize,
+
+        /// How long cached repository data is reused (hours)
+        #[arg(long, default_value = "24")]
+        cache_ttl_hours: u64,
+
+        /// Spread each repository's TTL between this and --cache-ttl-hours,
+        /// so the cache expires a slice at a time rather than all at once
+        #[arg(long)]
+        cache_ttl_min_hours: Option<u64>,
+
+        /// How long a cached contributor list is reused before it is
+        /// revalidated with its ETag (hours)
+        #[arg(long, default_value = "24")]
+        contributors_ttl_hours: u64,
+
+        /// At most this many contributor requests per run; past it, cached
+        /// lists are used as they are
+        #[arg(long)]
+        max_contributor_requests: Option<usize>,
 
         /// Output N-Triples file
         #[arg(short, long, required = true)]
@@ -1876,20 +1938,56 @@ fn main() {
         Commands::Npm {
             packages_file,
             endpoint,
+            max_depth,
+            max_packages,
             output,
+            cache_dir,
+            cache_ttl_hours,
+            threads,
         } => {
             eprintln!("=== PackageGraph NPM Collector ===");
+            eprintln!(
+                "Spider: max_depth={}, max_packages={}",
+                max_depth, max_packages
+            );
             eprintln!("Output: {}", output);
+            if let Some(ref cd) = cache_dir {
+                eprintln!("Cache: {} (TTL={}h)", cd, cache_ttl_hours);
+            }
             eprintln!();
 
-            let collector = pg_collect::npm::NpmCollector::new("https://registry.npmjs.org".into())
-                .with_graph(graph_uri.clone());
+            let new_collector = || {
+                pg_collect::npm::NpmCollector::new("https://registry.npmjs.org".into())
+                    .with_cache_ttl_hours(cache_ttl_hours)
+                    .with_threads(threads)
+                    .with_graph(graph_uri.clone())
+            };
+            let collector = match cache_dir {
+                Some(ref cd) => match new_collector().with_cache(cd) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!(
+                            "WARNING: cache init failed for {}: {}, proceeding without cache",
+                            cd, e
+                        );
+                        new_collector()
+                    }
+                },
+                None => new_collector(),
+            };
             if let Some(ref seed) = packages_file {
                 eprintln!("Seed: {}", seed);
-                collector.collect(seed, &output)
+                collector.collect(seed, max_depth, max_packages, &output)
             } else if let Some(ref ep) = endpoint {
                 eprintln!("Mode: auto-discover from Fuseki at {}", ep);
-                collector.collect_discover(ep, &auth, make_backend(), &output)
+                collector.collect_discover(
+                    ep,
+                    &auth,
+                    make_backend(),
+                    max_depth,
+                    max_packages,
+                    &output,
+                )
             } else {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -1906,6 +2004,9 @@ fn main() {
             output,
             cache_dir,
             cache_ttl_hours,
+            release_files,
+            threads,
+            no_serial_index,
         } => {
             eprintln!("=== PackageGraph PyPI Collector ===");
             eprintln!(
@@ -1918,8 +2019,12 @@ fn main() {
             }
             eprintln!();
 
+            eprintln!("Release files: {:?}", release_files);
             let collector = pg_collect::pypi::PypiCollector::new()
                 .with_cache_ttl_hours(cache_ttl_hours)
+                .with_release_files(release_files)
+                .with_threads(threads)
+                .with_serial_index(!no_serial_index)
                 .with_graph(graph_uri.clone());
             let collector = match cache_dir {
                 Some(ref cd) => match collector.with_cache(cd) {
@@ -1931,6 +2036,9 @@ fn main() {
                         );
                         pg_collect::pypi::PypiCollector::new()
                             .with_cache_ttl_hours(cache_ttl_hours)
+                            .with_release_files(release_files)
+                            .with_threads(threads)
+                            .with_serial_index(!no_serial_index)
                             .with_graph(graph_uri.clone())
                     }
                 },
@@ -2462,15 +2570,13 @@ fn main() {
         Commands::Maven {
             packages_file,
             endpoint,
-            search_base,
             repo_base,
             output,
             cache_dir,
-            cache_refresh,
+            cache_refresh: _,
             max_depth,
-            max_roots,
             max_packages,
-            delay_ms,
+            threads,
         } => {
             eprintln!("=== PackageGraph Maven Collector ===");
             eprintln!("Output: {}", output);
@@ -2480,11 +2586,6 @@ fn main() {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "max-packages must be > 0",
-                ))
-            } else if max_roots == 0 {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "max-roots must be > 0",
                 ))
             } else if !pg_collect::maven::is_maven_central(&repo_base) {
                 Err(std::io::Error::new(
@@ -2496,7 +2597,7 @@ fn main() {
                     cache_dir.as_ref().and_then(
                         |dir| match pg_collect::http_cache::HttpCache::new(dir, "maven") {
                             Ok(c) => {
-                                eprintln!("Cache: {} (refresh={})", dir, cache_refresh);
+                                eprintln!("Cache: {} (revalidating maven-metadata.xml)", dir);
                                 Some(c)
                             }
                             Err(e) => {
@@ -2508,22 +2609,20 @@ fn main() {
                             }
                         },
                     );
-                let mut collector = MavenCollector::new(search_base, repo_base);
+                let mut collector = MavenCollector::new(repo_base);
                 if let Some(cache) = http_cache {
                     collector.set_cache(cache);
                 }
                 let mut collector = collector
-                    .with_refresh(cache_refresh)
-                    .with_graph(graph_uri.clone());
+                    .with_graph(graph_uri.clone())
+                    .with_threads(threads);
                 collector.max_depth = max_depth;
-                collector.max_roots = max_roots;
                 collector.max_packages = max_packages;
-                collector.delay_ms = delay_ms;
 
                 if max_depth > 0 {
                     eprintln!(
-                        "Traversal: depth={}, max_roots={}, max_packages={}, delay={}ms",
-                        max_depth, max_roots, max_packages, delay_ms
+                        "Traversal: depth={}, max_packages={}",
+                        max_depth, max_packages
                     );
                 }
 
@@ -3096,6 +3195,13 @@ fn main() {
         // ─── Enricher Commands ─────────────────────────────────────────
         Commands::EnrichGithub {
             endpoint,
+            from_ntriples,
+            concurrency,
+            graphql_batch,
+            cache_ttl_hours,
+            cache_ttl_min_hours,
+            contributors_ttl_hours,
+            max_contributor_requests,
             output,
             github_token,
             cache_dir,
@@ -3107,7 +3213,16 @@ fn main() {
             load_graph,
         } => {
             eprintln!("=== PackageGraph GitHub Enricher ===");
-            eprintln!("Endpoint: {}", endpoint);
+            let endpoint = endpoint.unwrap_or_default();
+            if from_ntriples.is_empty() {
+                eprintln!("Endpoint: {}", endpoint);
+            } else {
+                eprintln!("Input: {} N-Triples file(s)", from_ntriples.len());
+                if load_graph.is_some() {
+                    eprintln!("Error: --load-graph needs --endpoint");
+                    std::process::exit(1);
+                }
+            }
             eprintln!("Output: {}", output);
             eprintln!();
 
@@ -3146,7 +3261,14 @@ fn main() {
                 auth.clone(),
                 make_backend(),
             )
-            .with_graph(graph_uri.clone());
+            .with_graph(graph_uri.clone())
+            .with_ntriples_inputs(from_ntriples)
+            .with_concurrency(concurrency)
+            .with_graphql_batch(graphql_batch)
+            .with_cache_ttl_hours(cache_ttl_hours)
+            .with_cache_ttl_min_hours(cache_ttl_min_hours)
+            .with_contributors_ttl_hours(contributors_ttl_hours)
+            .with_max_contributor_requests(max_contributor_requests);
 
             // Choose execution mode
             match (max_repos, load_graph) {
